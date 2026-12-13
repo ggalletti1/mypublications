@@ -2,7 +2,7 @@
   "id": "/mypublications/",
   "name": "MyPublications",
   "short_name": "MyPublications",
-  "description": "Published research, explained simply.",
+  "description": "Published science, explained simply.",
   "start_url": "/mypublications/",
   "scope": "/mypublications/",
   "display": "standalone",
