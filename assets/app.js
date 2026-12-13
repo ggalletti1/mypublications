@@ -1,4 +1,4 @@
-// MyPublications: Cover Flow fan with momentum scrolling, scrubber, summary card and a full-viewport zoom into the article. No network, no storage.
+// MyPublications: Cover Flow fan with momentum scrolling, scrubber, summary card and a zoom into the article. No network, no storage.
 'use strict';
 (() => {
   const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
@@ -6,7 +6,7 @@
   const pos = $('#pos'), prev = $('#prev'), next = $('#next');
   const reduce = matchMedia('(prefers-reduced-motion: reduce)');
   const N = covers.length, LAST = N - 1;
-  const ZOOM_MS = 320;                   // keep in sync with the .32s zoom transitions in style.css
+  const ZOOM_MS = 620;                   // keep in sync with the .62s zoom transition and the white veil timing in style.css
   const TAU = 325;                       // ms: coasting velocity decays as exp(-t / TAU)
   const VMIN = .003;                     // papers/ms: below this the fan stops coasting and settles
   const VMAX = .06;
@@ -84,26 +84,29 @@
     raf = requestAnimationFrame(frame);
   }
 
-  // the centred page grows to fill the viewport (solid, never fading) while the page behind scales up and fades; then the article opens in this tab
+  // the centred page glides to the middle of the viewport and scales up (GPU transform, its own aspect ratio, the 1440 px image stays crisp) while the
+  // page behind recedes and a white veil fades in over it; once the screen is white the article opens in this tab and the veil stays up while it loads
   function open(c) {
     if (pending) return;
     history.replaceState(null, '', '#' + papers[k].dataset.id);
     const url = c.href, nav = () => { window.location.href = url; };
     if (reduce.matches) { nav(); return; }
-    const r = c.getBoundingClientRect(), ov = document.createElement('div'), bg = document.createElement('div'), img = c.querySelector('img').cloneNode();
-    ov.className = 'zoomov'; bg.className = 'zoombg'; img.className = 'zoomimg'; img.alt = '';
-    const set = (l, t, w, h, rad) => { img.style.left = l + 'px'; img.style.top = t + 'px'; img.style.width = w + 'px'; img.style.height = h + 'px'; img.style.borderRadius = rad + 'px'; };
-    set(r.left, r.top, r.width, r.height, 6);
-    ov.append(bg, img); document.body.append(ov);
+    const r = c.getBoundingClientRect(), ov = document.createElement('div'), veil = document.createElement('div'), img = c.querySelector('img').cloneNode();
+    ov.className = 'zoomov'; veil.className = 'zoomveil'; img.className = 'zoomimg'; img.alt = ''; img.removeAttribute('loading');
+    img.style.left = r.left + 'px'; img.style.top = r.top + 'px'; img.style.width = r.width + 'px'; img.style.height = r.height + 'px';
+    img.style.transform = 'translate3d(0,0,0) scale(1)';
+    ov.append(img); document.body.append(ov, veil);
+    const vw = ov.clientWidth, vh = ov.clientHeight;
+    const s = clamp(Math.min(vw * .96 / r.width, vh * .96 / r.height), 1.75, 2);
     ov.offsetWidth;                      // commit the start frame
-    ov.classList.add('go'); wrap.classList.add('zooming');
-    set(0, 0, ov.clientWidth, ov.clientHeight, 0);
+    img.style.transform = 'translate3d(' + (vw / 2 - r.left - r.width / 2).toFixed(1) + 'px,' + (vh / 2 - r.top - r.height / 2).toFixed(1) + 'px,0) scale(' + s.toFixed(3) + ')';
+    veil.classList.add('go'); wrap.classList.add('zooming');
     pending = setTimeout(nav, ZOOM_MS);
   }
   // a page restored from the back/forward cache must not stay zoomed
   addEventListener('pageshow', () => {
     clearTimeout(pending); pending = 0;
-    $$('.zoomov').forEach(e => e.remove()); wrap.classList.remove('zooming');
+    $$('.zoomov, .zoomveil').forEach(e => e.remove()); wrap.classList.remove('zooming');
   });
   covers.forEach((c, i) => {
     c.addEventListener('click', ev => {
