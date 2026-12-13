@@ -1,19 +1,30 @@
-// MyPublications: Cover Flow fan, scrubber and summary card. The centred page zooms and opens its article in the same tab. No network, no storage.
+// MyPublications: Cover Flow fan with momentum scrolling, scrubber, summary card and a full-viewport zoom into the article. No network, no storage.
 'use strict';
 (() => {
   const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
-  const stage = $('#stage'), covers = $$('.cover'), papers = $$('.paper'), dots = $$('.dot');
+  const wrap = $('.wrap'), stage = $('#stage'), covers = $$('.cover'), papers = $$('.paper'), dots = $$('.dot');
   const pos = $('#pos'), prev = $('#prev'), next = $('#next');
   const reduce = matchMedia('(prefers-reduced-motion: reduce)');
-  const ZOOM_MS = 220;                   // keep in sync with the zoom animation in style.css
-  let k = 0;                             // active paper
-  let suppress = false;                  // swallow the click that ends a drag
-  let leaving = 0;                       // pending same-tab navigation after the zoom
+  const N = covers.length, LAST = N - 1;
+  const ZOOM_MS = 320;                   // keep in sync with the .32s zoom transitions in style.css
+  const TAU = 325;                       // ms: coasting velocity decays as exp(-t / TAU)
+  const VMIN = .003;                     // papers/ms: below this the fan stops coasting and settles
+  const VMAX = .06;
+  const W = .012;                        // 1/ms: stiffness of the critically damped settle / bounce-back spring
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const step = () => covers[0].offsetWidth * .45;   // pixels of drag per paper
+  const stretch = o => .55 * o / (1 + .55 * o / .7);  // rubber band: resists, never beyond .7 paper
+  const rubber = x => x < 0 ? -stretch(-x) : x > LAST ? LAST + stretch(x - LAST) : x;
 
-  function layout(at) {                  // at: fractional position (dragging) or k
+  let at = 0;                            // continuous position: 0 = newest paper, LAST = oldest
+  let k = 0;                             // settled paper
+  let lit = -1;                          // paper shown in the dots and the status line
+  let raf = 0, suppress = false, pending = 0, wheelTimer = 0;
+
+  function layout(p) {
     const w = covers[0].offsetWidth, near = w * .6, far = w * .2;
     covers.forEach((c, i) => {
-      const d = i - at, a = Math.abs(d), s = Math.sign(d), m = Math.min(a, 1);
+      const d = i - p, a = Math.abs(d), s = Math.sign(d), m = Math.min(a, 1);
       const x = s * (m * near + Math.max(a - 1, 0) * far);
       const rot = -s * m * 50, z = -m * w * .55 - Math.max(a - 1, 0) * 24;
       c.style.transform = 'translate3d(' + x.toFixed(1) + 'px,0,' + z.toFixed(1) + 'px) rotateY(' + rot.toFixed(1) + 'deg)';
@@ -21,37 +32,78 @@
       c.style.opacity = a > 4.5 ? '0' : '1';
       c.style.visibility = a > 5 ? 'hidden' : 'visible';
       c.classList.toggle('side', a > .5);
-      c.tabIndex = i === Math.round(at) ? 0 : -1;
+      c.tabIndex = i === clamp(Math.round(p), 0, LAST) ? 0 : -1;
     });
   }
-  function select(i, opts = {}) {
-    k = Math.max(0, Math.min(covers.length - 1, i));
-    const c = covers[k];
-    layout(k);
-    papers.forEach((p, n) => { p.hidden = n !== k; });
-    dots.forEach((d, n) => { d.classList.toggle('on', n === k); d.setAttribute('aria-current', n === k ? 'true' : 'false'); });
-    pos.textContent = c.dataset.year + ' · ' + (k + 1) + ' of ' + covers.length + (c.dataset.role ? ' · ★ ' + c.dataset.role : '');
-    prev.disabled = k === 0; next.disabled = k === covers.length - 1;
-    if (!opts.keepHash) history.replaceState(null, '', '#' + papers[k].dataset.id);   // Back from the article returns to this paper
+  function paint(i) {                    // dots, status line and chevrons follow the nearest paper, live
+    if (i === lit) return; lit = i;
+    const c = covers[i];
+    dots.forEach((d, n) => { d.classList.toggle('on', n === i); d.setAttribute('aria-current', n === i ? 'true' : 'false'); });
+    pos.textContent = c.dataset.year + ' · ' + (i + 1) + ' of ' + N + (c.dataset.role ? ' · ★ ' + c.dataset.role : '');
+    prev.disabled = i === 0; next.disabled = i === LAST;
   }
-  const go = d => select(k + d);
+  const live = () => paint(clamp(Math.round(at), 0, LAST));
+  const stopGlide = () => { cancelAnimationFrame(raf); raf = 0; clearTimeout(wheelTimer); };
+
+  // settle on paper i: summary card, #<id> hash (Back from the article returns here) and CSS transitions for discrete moves
+  function select(i, o = {}) {
+    stopGlide();
+    k = clamp(i, 0, LAST); at = k;
+    if (o.instant) stage.classList.add('drag'); else stage.classList.remove('drag');
+    layout(k); paint(k);
+    papers.forEach((p, n) => { p.hidden = n !== k; });
+    if (!o.keepHash) history.replaceState(null, '', '#' + papers[k].dataset.id);
+    if (o.instant) { stage.offsetWidth; stage.classList.remove('drag'); }
+  }
+  const go = d => select(Math.round(at) + d);
   prev.addEventListener('click', () => go(-1));
   next.addEventListener('click', () => go(1));
   dots.forEach((d, n) => d.addEventListener('click', () => select(n)));
 
-  // the centred page zooms in, then the article opens in this tab; Back returns to #<paper> in the fan
+  // momentum: coast with exponential velocity decay (v *= exp(-dt / TAU)), then settle on the nearest paper with a critically damped
+  // spring; past either end the same spring pulls the fan back (rubber band). v in papers/ms, target = forced resting paper or null.
+  function glide(v, target = null) {
+    stopGlide();
+    if (reduce.matches) { select(target == null ? Math.round(at) : target); return; }
+    stage.classList.add('drag');         // no CSS transitions while the frames are driven here
+    let last = performance.now(), tgt = target;
+    const spring = (b, h) => { v += (-W * W * (at - b) - 2 * W * v) * h; at += v * h; };
+    const frame = now => {
+      let rem = clamp(now - last, 0, 50); last = now;
+      while (rem > 0) {
+        const h = Math.min(rem, 8); rem -= h;
+        if (at < 0 || at > LAST) { tgt = at < 0 ? 0 : LAST; spring(tgt, h); }
+        else if (tgt == null && Math.abs(v) > VMIN) { at += v * h; v *= Math.exp(-h / TAU); }
+        else { if (tgt == null) tgt = clamp(Math.round(at), 0, LAST); spring(tgt, h); }
+        at = clamp(at, -1, N);
+      }
+      if (tgt != null && Math.abs(at - tgt) < .001 && Math.abs(v) < .0004) { select(tgt); return; }
+      layout(at); live();
+      raf = requestAnimationFrame(frame);
+    };
+    raf = requestAnimationFrame(frame);
+  }
+
+  // the centred page grows to fill the viewport (solid, never fading) while the page behind scales up and fades; then the article opens in this tab
   function open(c) {
-    if (leaving) return;
+    if (pending) return;
     history.replaceState(null, '', '#' + papers[k].dataset.id);
     const url = c.href, nav = () => { window.location.href = url; };
     if (reduce.matches) { nav(); return; }
-    stage.classList.add('leaving'); c.classList.add('zoom');
-    leaving = setTimeout(nav, ZOOM_MS);
+    const r = c.getBoundingClientRect(), ov = document.createElement('div'), bg = document.createElement('div'), img = c.querySelector('img').cloneNode();
+    ov.className = 'zoomov'; bg.className = 'zoombg'; img.className = 'zoomimg'; img.alt = '';
+    const set = (l, t, w, h, rad) => { img.style.left = l + 'px'; img.style.top = t + 'px'; img.style.width = w + 'px'; img.style.height = h + 'px'; img.style.borderRadius = rad + 'px'; };
+    set(r.left, r.top, r.width, r.height, 6);
+    ov.append(bg, img); document.body.append(ov);
+    ov.offsetWidth;                      // commit the start frame
+    ov.classList.add('go'); wrap.classList.add('zooming');
+    set(0, 0, ov.clientWidth, ov.clientHeight, 0);
+    pending = setTimeout(nav, ZOOM_MS);
   }
   // a page restored from the back/forward cache must not stay zoomed
   addEventListener('pageshow', () => {
-    clearTimeout(leaving); leaving = 0;
-    stage.classList.remove('leaving'); covers.forEach(c => c.classList.remove('zoom'));
+    clearTimeout(pending); pending = 0;
+    $$('.zoomov').forEach(e => e.remove()); wrap.classList.remove('zooming');
   });
   covers.forEach((c, i) => {
     c.addEventListener('click', ev => {
@@ -63,11 +115,14 @@
     c.addEventListener('dragstart', ev => ev.preventDefault());
   });
 
-  // swipe / drag: the fan follows the finger or mouse, then snaps to the nearest paper
+  // swipe / drag: the fan follows the finger or mouse; on release it keeps the speed of the last ~100 ms and coasts
   let start = null;
   stage.addEventListener('pointerdown', ev => {
     if (ev.button !== 0 || ev.target.closest('.nav')) return;
-    start = { x: ev.clientX, y: ev.clientY, k, id: ev.pointerId, moved: false };
+    const caught = !!raf || Math.abs(at - Math.round(at)) > .001;   // touching mid-glide (or mid-wheel) catches the fan where it is
+    stopGlide();
+    if (caught) { stage.classList.add('drag'); suppress = true; setTimeout(() => { suppress = false; }, 350); }
+    start = { x: ev.clientX, y: ev.clientY, at, idx: clamp(Math.round(at), 0, LAST), id: ev.pointerId, moved: false, caught, s: [{ t: ev.timeStamp, x: ev.clientX }] };
   });
   stage.addEventListener('pointermove', ev => {
     if (!start || ev.pointerId !== start.id) return;
@@ -77,32 +132,35 @@
       start.moved = true; stage.classList.add('drag');
       try { stage.setPointerCapture(ev.pointerId); } catch {}
     }
-    const step = covers[0].offsetWidth * .45;
-    layout(Math.max(-.4, Math.min(covers.length - .6, start.k - dx / step)));
+    start.s.push({ t: ev.timeStamp, x: ev.clientX });
+    while (start.s.length > 2 && ev.timeStamp - start.s[0].t > 100) start.s.shift();
+    at = rubber(start.at - dx / step());
+    layout(at); live();
   });
   const end = ev => {
     if (!start || ev.pointerId !== start.id) return;
-    if (start.moved) {
-      const dx = ev.clientX - start.x, step = covers[0].offsetWidth * .45;
-      let t = start.k - dx / step;
-      t = Math.abs(dx) > 30 && Math.round(t) === start.k ? start.k - Math.sign(dx) : Math.round(t);   // a short flick still turns one page
-      stage.classList.remove('drag'); suppress = ev.type === 'pointerup'; select(t);
-      setTimeout(() => { suppress = false; }, 350);
-    }
-    start = null;
+    const st = start; start = null;
+    if (!st.moved) { if (st.caught) glide(0); return; }
+    const a = st.s[0], b = st.s[st.s.length - 1], dt = b.t - a.t, dx = ev.clientX - st.x;
+    let v = dt > 0 && ev.timeStamp - b.t < 80 ? -((b.x - a.x) / dt) / step() : 0;   // papers/ms over the last ~100 ms; a held finger has none
+    v = clamp(v, -VMAX, VMAX);
+    let target = null;
+    if (Math.abs(dx) > 30 && clamp(Math.round(at + v * TAU), 0, LAST) === st.idx) target = clamp(st.idx - Math.sign(dx), 0, LAST);   // a short flick still turns one page
+    suppress = ev.type === 'pointerup'; setTimeout(() => { suppress = false; }, 350);
+    glide(v, target);
   };
   stage.addEventListener('pointerup', end);
   stage.addEventListener('pointercancel', end);
 
-  // trackpad / shift+wheel: horizontal scrolling turns pages
-  let acc = 0, wheelT = 0;
+  // trackpad / shift+wheel: horizontal scrolling moves the fan continuously, then it settles once the input pauses
   stage.addEventListener('wheel', ev => {
     const dx = Math.abs(ev.deltaX) > Math.abs(ev.deltaY) ? ev.deltaX : (ev.shiftKey ? ev.deltaY : 0);
     if (!dx) return;
     ev.preventDefault();
-    const now = performance.now(); if (now - wheelT > 260) acc = 0;
-    acc += dx;
-    if (Math.abs(acc) > 46) { go(Math.sign(acc)); acc = 0; wheelT = now; }
+    stopGlide(); stage.classList.add('drag');
+    at = clamp(at + dx / step() * (at < 0 || at > LAST ? .4 : 1), -.7, LAST + .7);
+    layout(at); live();
+    wheelTimer = setTimeout(() => glide(0), 120);
   }, { passive: false });
 
   document.addEventListener('keydown', ev => {
@@ -111,10 +169,8 @@
     else if (ev.key === 'ArrowRight') { ev.preventDefault(); go(1); }
   });
 
-  addEventListener('resize', () => layout(k));
+  addEventListener('resize', () => layout(at));
   const h = decodeURIComponent(location.hash.slice(1));
   const fromHash = papers.findIndex(p => p.dataset.id === h);
-  stage.classList.add('drag');
-  select(fromHash > 0 ? fromHash : 0, { keepHash: fromHash < 0 });
-  requestAnimationFrame(() => requestAnimationFrame(() => stage.classList.remove('drag')));
+  select(fromHash > 0 ? fromHash : 0, { keepHash: fromHash < 0, instant: true });
 })();
