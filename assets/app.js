@@ -22,12 +22,12 @@
   let raf = 0, suppress = false, pending = 0, wheelTimer = 0;
 
   function layout(p) {
-    const w = covers[0].offsetWidth, near = w * .6, far = w * .2;
+    const w = covers[0].getBoundingClientRect().width, near = w * .6, far = w * .2;
     covers.forEach((c, i) => {
       const d = i - p, a = Math.abs(d), s = Math.sign(d), m = Math.min(a, 1);
       const x = s * (m * near + Math.max(a - 1, 0) * far);
       const rot = -s * m * 50, z = -m * w * .55 - Math.max(a - 1, 0) * 24;
-      c.style.transform = 'translate3d(' + x.toFixed(1) + 'px,0,' + z.toFixed(1) + 'px) rotateY(' + rot.toFixed(1) + 'deg)';
+      c.style.transform = 'translate3d(' + x + 'px,0,' + z + 'px) rotateY(' + rot + 'deg)';
       c.style.zIndex = String(100 - Math.round(a * 10));
       c.style.opacity = a > 4.5 ? '0' : '1';
       c.style.visibility = a > 5 ? 'hidden' : 'visible';
@@ -172,8 +172,19 @@
     else if (ev.key === 'ArrowRight') { ev.preventDefault(); go(1); }
   });
 
-  addEventListener('resize', () => layout(at));
+  // a viewport change (rotation, mobile address bar settling) repositions the covers at once, never with the .5s transition
+  let resizeRaf = 0, wasReady = false;
+  addEventListener('resize', () => {
+    if (stage.classList.contains('ready')) wasReady = true;
+    stage.classList.remove('ready');
+    layout(at);
+    cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() => { resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0; if (wasReady) stage.classList.add('ready'); wasReady = false;
+    }); });
+  });
   const h = decodeURIComponent(location.hash.slice(1));
   const fromHash = papers.findIndex(p => p.dataset.id === h);
   select(fromHash > 0 ? fromHash : 0, { keepHash: fromHash < 0, instant: true });
+  requestAnimationFrame(() => requestAnimationFrame(() => stage.classList.add('ready')));   // cover transitions only once the settled fan has been painted
 })();
